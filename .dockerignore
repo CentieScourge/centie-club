@@ -12,3 +12,4 @@ media/
 deploy/
 docs/
 .github/
+k8s/

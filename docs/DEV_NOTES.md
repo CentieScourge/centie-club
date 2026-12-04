@@ -30,3 +30,20 @@ docker compose exec web python manage.py test
 - Enable `map/` page (route is commented out in `portal/urls.py`).
 - Add HTTPS (certbot) to nginx config.
 - Add more unit tests for models and forms.
+
+## Project Activity 2 (Dev part)
+
+- Metrics for Prometheus: `django-prometheus` middleware, endpoint `/metrics`
+  (requests, response codes, latency per view, process CPU/memory).
+- `/healthz/` endpoint for the Kubernetes liveness/startup probes.
+- `POD_IP` is added to `ALLOWED_HOSTS`, because probes and Prometheus call the pod by IP.
+- `python manage.py safe_migrate`: migrations under a PostgreSQL advisory lock, so two
+  replicas starting together do not migrate in parallel (used in `docker-entrypoint.sh`).
+- 3 new tests (12 in total): healthz, metrics endpoint, safe_migrate.
+- CI/CD pipeline (`.github/workflows/ci.yml`), 4 jobs:
+  1. Django checks and tests;
+  2. Docker image build, push to `ghcr.io/centiescourge/centie-club` (on push to dev/main);
+  3. deploy to a temporary Kubernetes cluster (kind) inside the runner: application +
+     PostgreSQL + Prometheus + Grafana, smoke tests, rolling update test;
+  4. rolling update of the real cluster on push to `main` (needs secret `KUBE_CONFIG`),
+     automatic rollback if the new version does not become ready.
