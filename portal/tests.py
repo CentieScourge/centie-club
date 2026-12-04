@@ -55,3 +55,22 @@ class AuthTests(TestCase):
     def test_notifications_requires_login(self):
         response = self.client.get(reverse('portal:notifications_api'))
         self.assertIn(response.status_code, (302, 403))
+
+
+class OpsEndpointsTests(TestCase):
+    """Endpoints used by Kubernetes probes and Prometheus."""
+
+    def test_healthz(self):
+        response = self.client.get('/healthz/')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b'ok')
+
+    def test_metrics_endpoint_exposes_django_metrics(self):
+        self.client.get(reverse('portal:home'))
+        response = self.client.get('/metrics')
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(b'django_http_requests_total_by_view_transport_method_total', response.content)
+
+    def test_safe_migrate_command_runs(self):
+        from django.core.management import call_command
+        call_command('safe_migrate', verbosity=0)
