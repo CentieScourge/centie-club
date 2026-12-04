@@ -11,7 +11,9 @@ until nc -z "$DB_HOST" "$DB_PORT"; do
 done
 echo "PostgreSQL is up."
 
-python manage.py migrate --noinput
+# safe_migrate = migrate under a PostgreSQL advisory lock, so several
+# replicas (Kubernetes pods) starting at once do not run migrations in parallel
+python manage.py safe_migrate
 python manage.py collectstatic --noinput
 
 exec "$@"
