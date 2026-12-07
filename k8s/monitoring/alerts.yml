@@ -1,0 +1,41 @@
+# Alert rules (visible in Prometheus -> Alerts)
+groups:
+  - name: cityhall
+    rules:
+      - alert: CityhallWebPodDown
+        expr: up{job="cityhall-web"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Web pod {{ $labels.pod }} does not answer on /metrics"
+
+      - alert: CityhallWebNoPods
+        expr: absent(up{job="cityhall-web"} == 1)
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "No running web pods: the site is down"
+
+      - alert: CityhallHigh5xxRate
+        expr: |
+          sum(rate(django_http_responses_total_by_status_total{job="cityhall-web",status=~"5.."}[5m]))
+            /
+          sum(rate(django_http_responses_total_by_status_total{job="cityhall-web"}[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than 5% of responses are 5xx errors"
+
+      - alert: CityhallSlowResponses
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(django_http_requests_latency_seconds_by_view_method_bucket{job="cityhall-web"}[5m]))
+          ) > 1
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "95% response time is above 1 second"

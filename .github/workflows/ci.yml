@@ -148,6 +148,61 @@ jobs:
           kubectl -n cityhall port-forward svc/cityhall-web 8081:8000 >/dev/null 2>&1 &
           curl -fsS --retry 10 --retry-connrefused --retry-delay 2 -o /dev/null -w "home page after update: HTTP %{http_code}\n" http://localhost:8081/
 
+      # Evidence for the report: command output and screenshots of the real pages
+      - name: Collect evidence (kubectl output)
+        if: steps.k8s.outputs.present == 'true'
+        continue-on-error: true
+        run: |
+          mkdir -p evidence
+          kubectl get nodes -o wide                                    > evidence/01-nodes.txt
+          kubectl get pods -A -o wide                                  > evidence/02-pods-all-namespaces.txt
+          kubectl -n cityhall get deploy,statefulset,svc,pvc,cm,secret > evidence/03-cityhall-resources.txt
+          kubectl -n monitoring get deploy,svc,cm,secret               > evidence/04-monitoring-resources.txt
+          kubectl -n cityhall rollout history deployment/cityhall-web  > evidence/05-rollout-history.txt
+          kubectl -n cityhall get replicasets -o wide                  > evidence/06-replicasets.txt
+          kubectl -n cityhall describe deployment cityhall-web         > evidence/07-deployment-describe.txt
+          kubectl -n cityhall logs deployment/cityhall-web --tail=40   > evidence/08-web-logs.txt
+          cat evidence/02-pods-all-namespaces.txt evidence/05-rollout-history.txt
+
+      - name: Collect evidence (screenshots)
+        if: steps.k8s.outputs.present == 'true'
+        continue-on-error: true
+        run: |
+          # Kubernetes dashboard with a read-all token, only inside this temporary cluster
+          kubectl apply -f https://raw.githubusercontent.com/kubernetes/dashboard/v2.7.0/aio/deploy/recommended.yaml
+          kubectl -n kubernetes-dashboard create serviceaccount ci-viewer
+          kubectl create clusterrolebinding ci-viewer --clusterrole=cluster-admin --serviceaccount=kubernetes-dashboard:ci-viewer
+          kubectl -n kubernetes-dashboard rollout status deployment/kubernetes-dashboard --timeout=180s
+          export DASHBOARD_TOKEN="$(kubectl -n kubernetes-dashboard create token ci-viewer)"
+          export GRAFANA_PASSWORD="$(kubectl -n monitoring get secret grafana-admin -o jsonpath='{.data.password}' | base64 -d)"
+
+          kubectl -n cityhall             port-forward svc/cityhall-web         18080:8000 >/dev/null 2>&1 &
+          kubectl -n monitoring           port-forward svc/prometheus           19090:9090 >/dev/null 2>&1 &
+          kubectl -n monitoring           port-forward svc/grafana              13000:3000 >/dev/null 2>&1 &
+          kubectl -n kubernetes-dashboard port-forward svc/kubernetes-dashboard 18443:443  >/dev/null 2>&1 &
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 2 -o /dev/null http://localhost:18080/healthz/
+
+          # traffic for the graphs: 90 seconds of requests to different pages
+          for i in $(seq 1 90); do
+            for u in / /laws/ /business/ /employees/ /accounts/login/ /no-such-page/; do
+              curl -s -o /dev/null "http://localhost:18080$u" || true
+            done
+            sleep 1
+          done
+
+          pip install --quiet playwright
+          python -m playwright install --with-deps chromium
+          python scripts/ci_evidence.py
+          ls -la evidence
+
+      - name: Upload evidence
+        if: always() && steps.k8s.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence
+          path: evidence/
+          if-no-files-found: warn
+
       - name: Debug information (only if something failed)
         if: failure()
         run: |

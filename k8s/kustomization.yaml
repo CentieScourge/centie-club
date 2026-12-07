@@ -1,0 +1,38 @@
+# Deploy everything:   kubectl apply -k k8s
+# (run k8s/create-secrets.sh first)
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - namespace.yaml
+  - web-configmap.yaml
+  - postgres.yaml
+  - web.yaml
+  - monitoring/prometheus-rbac.yaml
+  - monitoring/prometheus.yaml
+  - monitoring/grafana.yaml
+
+# Config files are kept as normal files and turned into ConfigMaps
+configMapGenerator:
+  - name: prometheus-config
+    namespace: monitoring
+    files:
+      - monitoring/prometheus.yml
+      - monitoring/alerts.yml
+  - name: grafana-provisioning
+    namespace: monitoring
+    files:
+      - monitoring/grafana-datasource.yml
+      - monitoring/grafana-dashboards.yml
+  - name: grafana-dashboards
+    namespace: monitoring
+    files:
+      - monitoring/dashboards/cityhall-overview.json
+
+generatorOptions:
+  disableNameSuffixHash: true
+
+# Image tag of the application (CI/CD pushes sha-<commit>, dev and latest)
+images:
+  - name: ghcr.io/centiescourge/centie-club
+    newTag: latest

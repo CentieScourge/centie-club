@@ -1,0 +1,10 @@
+# Grafana provisioning: load every dashboard JSON from the folder below
+apiVersion: 1
+providers:
+  - name: cityhall
+    folder: City Hall
+    type: file
+    disableDeletion: true
+    allowUiUpdates: true
+    options:
+      path: /var/lib/grafana/dashboards

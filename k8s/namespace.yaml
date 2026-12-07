@@ -1,0 +1,10 @@
+# Two namespaces: the application and the monitoring stack
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cityhall
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: monitoring
