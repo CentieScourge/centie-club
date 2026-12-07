@@ -1,0 +1,19 @@
+# Non-secret settings of the Django application.
+# Secrets (SECRET_KEY, DB_PASSWORD) live in the Secret "cityhall-secrets",
+# created by k8s/create-secrets.sh and never stored in Git.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cityhall-web-config
+  namespace: cityhall
+data:
+  DEBUG: "False"
+  # Host names the site may be opened with. If you open the site by another
+  # address (for example http://<node-ip>:30080), add that host here,
+  # otherwise Django answers "400 Bad Request".
+  ALLOWED_HOSTS: "localhost,127.0.0.1,centie.club,www.centie.club,cityhall-web,cityhall-web.cityhall.svc"
+  DB_NAME: "cityhall"
+  DB_USER: "cityhall"
+  DB_HOST: "cityhall-db"
+  DB_PORT: "5432"
+  SECURE_SSL_REDIRECT: "False"

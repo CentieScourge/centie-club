@@ -1,0 +1,80 @@
+# PostgreSQL 16: StatefulSet with a persistent volume + internal Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: cityhall-db
+  namespace: cityhall
+  labels:
+    app: cityhall-db
+spec:
+  clusterIP: None            # headless: stable DNS name cityhall-db
+  selector:
+    app: cityhall-db
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: cityhall-db
+  namespace: cityhall
+  labels:
+    app: cityhall-db
+spec:
+  serviceName: cityhall-db
+  replicas: 1
+  selector:
+    matchLabels:
+      app: cityhall-db
+  template:
+    metadata:
+      labels:
+        app: cityhall-db
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16-alpine
+          ports:
+            - name: postgres
+              containerPort: 5432
+          env:
+            - name: POSTGRES_DB
+              value: cityhall
+            - name: POSTGRES_USER
+              value: cityhall
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: cityhall-secrets
+                  key: DB_PASSWORD
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "cityhall", "-d", "cityhall"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "cityhall", "-d", "cityhall"]
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              memory: 512Mi
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: pgdata
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 1Gi
