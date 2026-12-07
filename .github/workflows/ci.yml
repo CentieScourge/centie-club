@@ -1,0 +1,246 @@
+name: CI/CD
+
+# Pipeline:  test -> build (image to GHCR) -> k8s-test (deploy to a temporary
+# Kubernetes cluster and check it) -> deploy (rolling update of the real cluster)
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+env:
+  IMAGE: ghcr.io/centiescourge/centie-club
+
+jobs:
+  # ---------------------------------------------------------------- 1. CI
+  test:
+    name: 1. Django checks and tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: cityhall
+          POSTGRES_USER: cityhall
+          POSTGRES_PASSWORD: cityhall
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U cityhall"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      SECRET_KEY: ci-secret-key-not-for-production
+      DEBUG: "False"
+      ALLOWED_HOSTS: localhost,127.0.0.1
+      DB_NAME: cityhall
+      DB_USER: cityhall
+      DB_PASSWORD: cityhall
+      DB_HOST: localhost
+      DB_PORT: "5432"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python manage.py check
+      - run: python manage.py makemigrations --check --dry-run
+      - run: python manage.py test --verbosity 2
+
+  # ------------------------------------------------- 2. Build and publish
+  build:
+    name: 2. Build Docker image
+    runs-on: ubuntu-latest
+    needs: test
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t "$IMAGE:sha-${GITHUB_SHA::7}" .
+      # Pull requests only build; pushes to dev/main also publish the image
+      - name: Push image to GitHub Container Registry
+        if: github.event_name == 'push'
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+          docker push "$IMAGE:sha-${GITHUB_SHA::7}"
+          docker tag  "$IMAGE:sha-${GITHUB_SHA::7}" "$IMAGE:${GITHUB_REF_NAME}"
+          docker push "$IMAGE:${GITHUB_REF_NAME}"
+          if [ "$GITHUB_REF_NAME" = "main" ]; then
+            docker tag  "$IMAGE:sha-${GITHUB_SHA::7}" "$IMAGE:latest"
+            docker push "$IMAGE:latest"
+          fi
+
+  # ------------------------- 3. Deploy to a temporary cluster and test it
+  k8s-test:
+    name: 3. Deploy to test Kubernetes (kind)
+    runs-on: ubuntu-latest
+    needs: test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check that Kubernetes manifests exist
+        id: k8s
+        run: |
+          if [ -f k8s/kustomization.yaml ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "k8s/ not in this branch yet - skipping"; fi
+
+      - name: Build image
+        if: steps.k8s.outputs.present == 'true'
+        run: docker build -t "$IMAGE:ci" .
+
+      - name: Create kind cluster
+        if: steps.k8s.outputs.present == 'true'
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: cityhall
+
+      - name: Load image into the cluster
+        if: steps.k8s.outputs.present == 'true'
+        run: kind load docker-image "$IMAGE:ci" --name cityhall
+
+      - name: Deploy application and monitoring
+        if: steps.k8s.outputs.present == 'true'
+        run: |
+          sh k8s/create-secrets.sh
+          kubectl kustomize k8s | sed "s#$IMAGE:latest#$IMAGE:ci#" | kubectl apply -f -
+          kubectl -n cityhall   rollout status statefulset/cityhall-db --timeout=180s
+          kubectl -n cityhall   rollout status deployment/cityhall-web --timeout=300s
+          kubectl -n monitoring rollout status deployment/prometheus   --timeout=180s
+          kubectl -n monitoring rollout status deployment/grafana      --timeout=180s
+          kubectl get pods -A -o wide
+
+      - name: Smoke test - site, health and metrics
+        if: steps.k8s.outputs.present == 'true'
+        run: |
+          kubectl -n cityhall port-forward svc/cityhall-web 8080:8000 >/dev/null 2>&1 &
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 2 -o /dev/null -w "home page:  HTTP %{http_code}\n" http://localhost:8080/
+          curl -fsS -o /dev/null -w "laws page:  HTTP %{http_code}\n" http://localhost:8080/laws/
+          curl -fsS -o /dev/null -w "healthz:    HTTP %{http_code}\n" http://localhost:8080/healthz/
+          N=$(curl -fsS http://localhost:8080/metrics | grep -c '^django_http_requests_total_by_method_total' || true)
+          echo "metrics:    $N django request series exported"
+          [ "$N" -gt 0 ]
+
+      - name: Smoke test - Prometheus scrapes both web pods
+        if: steps.k8s.outputs.present == 'true'
+        run: |
+          kubectl -n monitoring port-forward svc/prometheus 9090:9090 >/dev/null 2>&1 &
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 2 -o /dev/null http://localhost:9090/-/ready
+          for i in $(seq 1 24); do
+            UP=$(curl -fsS 'http://localhost:9090/api/v1/query?query=sum(up%7Bjob%3D%22cityhall-web%22%7D)' | jq -r '.data.result[0].value[1] // "0"')
+            echo "attempt $i: web pods up in Prometheus = $UP"
+            if [ "$UP" = "2" ]; then exit 0; fi
+            sleep 5
+          done
+          echo "Prometheus does not see 2 healthy web pods"; exit 1
+
+      - name: Rolling update test (no downtime)
+        if: steps.k8s.outputs.present == 'true'
+        run: |
+          kubectl -n cityhall rollout restart deployment/cityhall-web
+          kubectl -n cityhall rollout status  deployment/cityhall-web --timeout=300s
+          kubectl -n cityhall rollout history deployment/cityhall-web
+          kubectl -n cityhall get pods -o wide
+          # the old port-forward pointed to a pod that was replaced, open a new one
+          kubectl -n cityhall port-forward svc/cityhall-web 8081:8000 >/dev/null 2>&1 &
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 2 -o /dev/null -w "home page after update: HTTP %{http_code}\n" http://localhost:8081/
+
+      # Evidence for the report: command output and screenshots of the real pages
+      - name: Collect evidence (kubectl output)
+        if: steps.k8s.outputs.present == 'true'
+        continue-on-error: true
+        run: |
+          mkdir -p evidence
+          kubectl get nodes -o wide                                    > evidence/01-nodes.txt
+          kubectl get pods -A -o wide                                  > evidence/02-pods-all-namespaces.txt
+          kubectl -n cityhall get deploy,statefulset,svc,pvc,cm,secret > evidence/03-cityhall-resources.txt
+          kubectl -n monitoring get deploy,svc,cm,secret               > evidence/04-monitoring-resources.txt
+          kubectl -n cityhall rollout history deployment/cityhall-web  > evidence/05-rollout-history.txt
+          kubectl -n cityhall get replicasets -o wide                  > evidence/06-replicasets.txt
+          kubectl -n cityhall describe deployment cityhall-web         > evidence/07-deployment-describe.txt
+          kubectl -n cityhall logs deployment/cityhall-web --tail=40   > evidence/08-web-logs.txt
+          cat evidence/02-pods-all-namespaces.txt evidence/05-rollout-history.txt
+
+      - name: Collect evidence (screenshots)
+        if: steps.k8s.outputs.present == 'true'
+        continue-on-error: true
+        run: |
+          # Kubernetes dashboard with a read-all token, only inside this temporary cluster
+          kubectl apply -f https://raw.githubusercontent.com/kubernetes/dashboard/v2.7.0/aio/deploy/recommended.yaml
+          kubectl -n kubernetes-dashboard create serviceaccount ci-viewer
+          kubectl create clusterrolebinding ci-viewer --clusterrole=cluster-admin --serviceaccount=kubernetes-dashboard:ci-viewer
+          kubectl -n kubernetes-dashboard rollout status deployment/kubernetes-dashboard --timeout=180s
+          export DASHBOARD_TOKEN="$(kubectl -n kubernetes-dashboard create token ci-viewer)"
+          export GRAFANA_PASSWORD="$(kubectl -n monitoring get secret grafana-admin -o jsonpath='{.data.password}' | base64 -d)"
+
+          kubectl -n cityhall             port-forward svc/cityhall-web         18080:8000 >/dev/null 2>&1 &
+          kubectl -n monitoring           port-forward svc/prometheus           19090:9090 >/dev/null 2>&1 &
+          kubectl -n monitoring           port-forward svc/grafana              13000:3000 >/dev/null 2>&1 &
+          kubectl -n kubernetes-dashboard port-forward svc/kubernetes-dashboard 18443:443  >/dev/null 2>&1 &
+          curl -fsS --retry 10 --retry-connrefused --retry-delay 2 -o /dev/null http://localhost:18080/healthz/
+
+          # traffic for the graphs: 90 seconds of requests to different pages
+          for i in $(seq 1 90); do
+            for u in / /laws/ /business/ /employees/ /accounts/login/ /no-such-page/; do
+              curl -s -o /dev/null "http://localhost:18080$u" || true
+            done
+            sleep 1
+          done
+
+          pip install --quiet playwright
+          python -m playwright install --with-deps chromium
+          python scripts/ci_evidence.py
+          ls -la evidence
+
+      - name: Upload evidence
+        if: always() && steps.k8s.outputs.present == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence
+          path: evidence/
+          if-no-files-found: warn
+
+      - name: Debug information (only if something failed)
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide || true
+          kubectl -n cityhall describe pods || true
+          kubectl -n cityhall logs -l app=cityhall-web --tail=100 --all-containers || true
+          kubectl -n monitoring logs -l app=prometheus --tail=50 || true
+          kubectl -n monitoring logs -l app=grafana --tail=50 || true
+
+  # ------------------------------------------------ 4. CD to the cluster
+  deploy:
+    name: 4. Deploy to cluster (rolling update)
+    runs-on: ubuntu-latest
+    needs: [build, k8s-test]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    env:
+      KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+    steps:
+      - name: Check that cluster credentials are configured
+        id: creds
+        run: |
+          if [ -n "$KUBE_CONFIG" ]; then echo "present=true" >> "$GITHUB_OUTPUT"; else echo "Secret KUBE_CONFIG is not set - automatic deploy skipped (see docs/K8S_MONITORING.md)"; fi
+
+      - name: Configure kubectl
+        if: steps.creds.outputs.present == 'true'
+        run: |
+          mkdir -p ~/.kube
+          echo "$KUBE_CONFIG" | base64 -d > ~/.kube/config
+          chmod 600 ~/.kube/config
+
+      - name: Rolling update to the new image
+        if: steps.creds.outputs.present == 'true'
+        run: |
+          kubectl -n cityhall set image deployment/cityhall-web web="$IMAGE:sha-${GITHUB_SHA::7}"
+          if ! kubectl -n cityhall rollout status deployment/cityhall-web --timeout=300s; then
+            echo "Rollout failed - rolling back to the previous version"
+            kubectl -n cityhall rollout undo deployment/cityhall-web
+            kubectl -n cityhall rollout status deployment/cityhall-web --timeout=300s
+            exit 1
+          fi
+          kubectl -n cityhall get pods -o wide

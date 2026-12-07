@@ -15,6 +15,12 @@ DEBUG = config('DEBUG', default=False, cast=bool)
 
 ALLOWED_HOSTS = config('ALLOWED_HOSTS', default='localhost,127.0.0.1', cast=Csv())
 
+# Kubernetes: kubelet probes and Prometheus call the pod by its IP address,
+# so the pod IP (passed through the Downward API) must be an allowed host.
+POD_IP = config('POD_IP', default='')
+if POD_IP:
+    ALLOWED_HOSTS.append(POD_IP)
+
 INSTALLED_APPS = [
     'django.contrib.admin',
     'django.contrib.auth',
@@ -29,12 +35,15 @@ INSTALLED_APPS = [
     'crispy_bootstrap5',
     'rest_framework',
     'django_filters',
+    'django_prometheus',
     # Local
     'accounts.apps.AccountsConfig',
     'portal.apps.PortalConfig',
 ]
 
 MIDDLEWARE = [
+    # Prometheus: must be the first and the last middleware
+    'django_prometheus.middleware.PrometheusBeforeMiddleware',
     'django.middleware.security.SecurityMiddleware',
     'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
@@ -44,6 +53,7 @@ MIDDLEWARE = [
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     'simple_history.middleware.HistoryRequestMiddleware',
+    'django_prometheus.middleware.PrometheusAfterMiddleware',
 ]
 
 ROOT_URLCONF = 'cityhall.urls'
